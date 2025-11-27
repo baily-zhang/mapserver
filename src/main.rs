@@ -85,9 +85,17 @@ fn main() {
     let listener = TcpListener::bind("localhost:3000").expect("Unable to bind to port 3000");
     println!("Now listening to port 3000...");
 
+    let thread_pool = ThreadPool::new(5);
+    let data_mutex = Arc::new(Mutex::new(data_rx));
+
     for stream_result in listener.incoming() {
+        let req_tx_clone: Sender<()> = req_tx.clone();
+        let data_mutex_clone: Arc<Mutex<Receiver<Vec<Flight>>>> = data_mutex.clone();
+
         if let Ok(stream) = stream_result {
-            process_stream(stream, &req_tx, &data_rx);
+            thread_pool.execute(move || {
+                process_stream(stream, &req_tx_clone, data_mutex_clone);
+            });
         }
     }
     handle.join().unwrap();
@@ -241,7 +249,7 @@ fn move_aircrafts(data_set: &mut [Flight]) {
 fn process_stream(
     mut stream: TcpStream,
     data_request: &Sender<()>,
-    data_receiver: &Receiver<Vec<Flight>>,
+    data_receiver: Arc<Mutex<Receiver<Vec<Flight>>>>,
 ) {
     let http_request = read_http_request(&mut stream);
     if http_request.iter().count() <= 0 {
@@ -302,11 +310,15 @@ fn send_http_respond(stream: &mut TcpStream, data: &Option<Vec<Flight>>) {
 
 fn get_latest_traffic_data(
     data_requester: &Sender<()>,
-    data_receiver: &Receiver<Vec<Flight>>,
+    data_receiver: Arc<Mutex<Receiver<Vec<Flight>>>>,
 ) -> Option<Vec<Flight>> {
     data_requester.send(()).unwrap();
 
-    match data_receiver.recv_timeout(Duration::from_millis(5000)) {
+    match data_receiver
+        .lock()
+        .unwrap()
+        .recv_timeout(Duration::from_millis(5000))
+    {
         Ok(data) => Some(data),
         _ => None,
     }
