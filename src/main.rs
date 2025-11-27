@@ -1,17 +1,20 @@
+use rand::Rng;
+use serde::Serialize;
 use std::io::{prelude::*, stdout, BufReader, Write}; // why I add prelude?
 use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::Duration;
 use std::{fmt, process, thread};
-
-use rand::Rng;
+use threadpool::ThreadPool;
 
 const MAP_WIDTH: i32 = 20;
 const MAP_HEIGHT: i32 = 10;
 const MAX_NUM_AIRCRAFTS: i32 = 10;
 const MIN_NUM_AIRCRAFTS: i32 = 10;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 enum Direction {
     N,
     NE,
@@ -38,7 +41,7 @@ impl fmt::Display for Direction {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 struct Flight {
     id: String,
     x: i32,
@@ -54,9 +57,17 @@ fn main() {
     draw_char_map(&traffic_data);
 
     // periodically move the aircrafts
+    let (req_tx, req_rx) = mpsc::channel();
+    let (data_tx, data_rx) = mpsc::channel();
+
     let handle = thread::spawn(move || {
         let mut skip_counter = 0;
         loop {
+            // check to see if data has been requested
+            if let Ok(_) = req_rx.try_recv() {
+                data_tx.send(traffic_data.clone()).unwrap();
+            }
+
             if skip_counter == 3 {
                 move_aircrafts(&mut traffic_data);
                 draw_char_map(&traffic_data);
@@ -76,7 +87,7 @@ fn main() {
 
     for stream_result in listener.incoming() {
         if let Ok(stream) = stream_result {
-            process_stream(stream);
+            process_stream(stream, &req_tx, &data_rx);
         }
     }
     handle.join().unwrap();
@@ -227,8 +238,30 @@ fn move_aircrafts(data_set: &mut [Flight]) {
         }
     }
 }
-fn process_stream(mut stream: TcpStream) {
+fn process_stream(
+    mut stream: TcpStream,
+    data_request: &Sender<()>,
+    data_receiver: &Receiver<Vec<Flight>>,
+) {
     let http_request = read_http_request(&mut stream);
+    if http_request.iter().count() <= 0 {
+        return;
+    }
+
+    if http_request[0].len() < 6 {
+        return;
+    }
+
+    let test: &str = &http_request[0][..6];
+
+    if test != "GET / " {
+        println!("Request {} ignored: ", http_request[0]);
+        return;
+    }
+
+    let last_traffic_data = get_latest_traffic_data(data_request, data_receiver);
+    dbg!(&last_traffic_data);
+    send_http_respond(&mut stream, &last_traffic_data);
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Vec<String> {
@@ -240,5 +273,41 @@ fn read_http_request(stream: &mut TcpStream) -> Vec<String> {
         .collect();
     println!("Request: {:#?}", http_request);
 
-    return http_request;
+    http_request
+}
+
+fn send_http_respond(stream: &mut TcpStream, data: &Option<Vec<Flight>>) {
+    let response_line: &str = "HTTP/1.1 200 OK";
+
+    // let payload: &str = "<h1>Hello Client</h1>\r\n";
+    let empty: Vec<Flight> = vec![];
+
+    let data_unwrapped: &Vec<Flight> = match data {
+        None => &empty,
+        Some(data) => &data,
+    };
+    let serialization_result = serde_json::to_string(data_unwrapped);
+    let payload = match serialization_result {
+        Ok(str) => str,
+        _ => String::from("[]"),
+    };
+
+    let content_length: usize = payload.len();
+    let content_type: &str = "application/json";
+    let headers: String = format!("Content-Length: {content_length}\r\nAccess-Control-Allow-Origin :*\r\nContent-Type: {content_type} \r\n");
+    let http_response: String = format!("{response_line}\r\n{headers}\r\n{payload}");
+
+    stream.write_all(http_response.as_bytes()).unwrap();
+}
+
+fn get_latest_traffic_data(
+    data_requester: &Sender<()>,
+    data_receiver: &Receiver<Vec<Flight>>,
+) -> Option<Vec<Flight>> {
+    data_requester.send(()).unwrap();
+
+    match data_receiver.recv_timeout(Duration::from_millis(5000)) {
+        Ok(data) => Some(data),
+        _ => None,
+    }
 }
